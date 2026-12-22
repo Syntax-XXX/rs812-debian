@@ -10,8 +10,9 @@ debootstrap --arch=armel --foreign --variant=minbase --include=systemd-sysv,udev
 cp /usr/bin/qemu-arm-static "$R/usr/bin/"
 chroot "$R" /debootstrap/debootstrap --second-stage
 # modules into usr/lib (Debian 12: /lib is a symlink to usr/lib – don't overwrite it!)
-mkdir -p "$R/usr/lib/modules" && cp -a "$MODS"/. "$R/usr/lib/modules/"
-cp -a "$HERE/files/." "$R/"
+mkdir -p "$R/usr/lib/modules" && cp -a --no-preserve=ownership "$MODS"/. "$R/usr/lib/modules/"
+# root owns the files, not whoever cloned this repository (uid 1000 would be "admin" on the NAS, even for /etc itself)
+cp -a --no-preserve=ownership "$HERE/files/." "$R/"
 mv "$R/etc/mdadm/mdadm.conf.example" "$R/etc/mdadm/mdadm.conf"
 mkdir -p "$R/volume1" "$R/volume2" "$R/volume3"
 echo rackstation > "$R/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 rackstation\n' > "$R/etc/hosts"
