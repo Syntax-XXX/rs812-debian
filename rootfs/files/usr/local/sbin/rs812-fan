@@ -1,28 +1,82 @@
 #!/bin/bash
 # RS812 fan control: the hottest disk sets the gpio-fan level (pwm1 0..255).
-# Sleeping disks are not woken (smartctl -n standby). Without a reading: medium level.
+# Sleeping disks are not woken (smartctl -n standby).
+# Fails safe: full speed as soon as a SATA disk is neither asleep nor readable, or no disk is found at all.
+#   rs812-fan               control loop (rs812-fan.service)
+#   rs812-fan --full-speed  full speed and exit; the service runs this whenever the loop ends, for any reason
 set -u
-F=$(grep -l '^gpio_fan$' /sys/class/hwmon/hwmon*/name 2>/dev/null | head -1 | xargs -r dirname)
-[ -n "$F" ] || { modprobe gpio_fan; sleep 2; F=$(grep -l '^gpio_fan$' /sys/class/hwmon/hwmon*/name | head -1 | xargs -r dirname); }
-[ -n "$F" ] || { echo "no gpio_fan found"; exit 1; }
-echo 1 > "$F/pwm1_enable"
-last=-1
-while true; do
-  max=0; awake=0
-  for d in /dev/sd[a-z]; do
-    t=$(smartctl -n standby -A "$d" 2>/dev/null | awk '$1==194 || $1==190 {print $10; exit}')
-    [ -n "$t" ] && { awake=1; [ "$t" -gt "$max" ] && max=$t; }
+
+find_fan() {
+  local n
+  for n in /sys/class/hwmon/hwmon*/name; do
+    [ "$(cat "$n" 2>/dev/null)" = gpio_fan ] && { F=${n%/name}; return 0; }
   done
-  if   [ "$awake" -eq 0 ]; then pwm=36     # all disks asleep: quietest level
-  elif [ "$max" -lt 36 ]; then pwm=36      # cool: quiet
-  elif [ "$max" -lt 40 ]; then pwm=73
-  elif [ "$max" -lt 44 ]; then pwm=109
-  elif [ "$max" -lt 48 ]; then pwm=146
-  elif [ "$max" -lt 52 ]; then pwm=182
-  else pwm=255; fi                         # hot: full speed
-  if [ "$pwm" != "$last" ]; then
-    echo "$pwm" > "$F/pwm1"; last=$pwm
-    echo "disks max ${max}°C (awake: $awake) -> pwm $pwm, $(cat $F/fan1_input) rpm"
+  return 1
+}
+
+F=
+find_fan || { modprobe gpio_fan; sleep 2; find_fan; } || { echo "no gpio_fan found - the fan is NOT controlled" >&2; exit 1; }
+
+if [ "${1:-}" = --full-speed ]; then
+  { echo 1 > "$F/pwm1_enable"; echo 255 > "$F/pwm1"; } 2>/dev/null && ok=1 || ok=
+  # 0 = no manual control: the gpio-fan driver itself switches to its highest speed
+  echo 0 > "$F/pwm1_enable" && ok=1
+  [ -n "$ok" ] || { echo "could not set the fan to full speed" >&2; exit 1; }
+  echo "fan set to full speed"
+  exit 0
+fi
+
+alive() { [ -z "${NOTIFY_SOCKET:-}" ] || systemd-notify WATCHDOG=1 || true; }
+
+# prints the temperature, "asleep" or "unreadable"
+read_disk() {
+  local out t try
+  for try in 1 2; do
+    out=$(timeout -k 5 30 smartctl -n standby -A "/dev/$1" 2>&1)
+    case "$out" in *"Device is in STANDBY"*|*"Device is in SLEEP"*) echo asleep; return ;; esac
+    # the higher one of 190 (airflow) and 194 (disk); anything outside 1..100 is not a temperature
+    t=$(awk '($1==194 || $1==190) && $10 ~ /^[0-9]+$/ && $10>0 && $10<=100 && $10+0>m {m=$10+0} END {if (m) print m}' <<<"$out")
+    [ -n "$t" ] && { echo "$t"; return; }
+    [ "$try" = 2 ] || sleep 2
+  done
+  echo unreadable
+}
+
+echo 1 > "$F/pwm1_enable" || exit 1
+last=
+while true; do
+  max=0 awake=0 disks=0 bad=
+  for b in /sys/block/sd*; do
+    [ -e "$b" ] || continue
+    d=${b##*/}
+    alive
+    t=$(read_disk "$d")
+    # only the bays (SATA) must have a reading; USB sticks usually have none
+    case "$(readlink -f "$b")" in */ata[0-9]*) disks=$((disks+1)) ;; *) [ "$t" = unreadable ] && continue ;; esac
+    case "$t" in
+      asleep) ;;
+      unreadable) bad="$bad $d" ;;
+      *) awake=$((awake+1)); [ "$t" -gt "$max" ] && max=$t ;;
+    esac
+  done
+  if   [ -n "$bad" ]; then pwm=255 why="NO temperature from$bad - full speed"
+  elif [ "$disks" -eq 0 ]; then pwm=255 why="no disk found - full speed"
+  elif [ "$awake" -eq 0 ]; then pwm=36 why="all disks asleep"   # quietest level
+  else
+    why="disks max ${max}°C (awake: $awake)"
+    if   [ "$max" -lt 36 ]; then pwm=36      # cool: quiet
+    elif [ "$max" -lt 40 ]; then pwm=73
+    elif [ "$max" -lt 44 ]; then pwm=109
+    elif [ "$max" -lt 48 ]; then pwm=146
+    elif [ "$max" -lt 52 ]; then pwm=182
+    else pwm=255; fi                         # hot: full speed
   fi
+  # written every time: something else may have changed it. If it fails, the service ends and --full-speed runs.
+  echo "$pwm" > "$F/pwm1" || { echo "cannot write $F/pwm1" >&2; exit 1; }
+  if [ "$pwm$bad" != "$last" ]; then
+    last=$pwm$bad
+    echo "$why -> pwm $pwm, $(cat "$F/fan1_input" 2>/dev/null) rpm"
+  fi
+  alive
   sleep 60
 done

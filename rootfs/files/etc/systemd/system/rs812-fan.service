@@ -1,11 +1,18 @@
 [Unit]
 Description=RS812 fan control by disk temperature
 After=local-fs.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/sbin/rs812-fan
+# however the control ends (crash, kill, stop, removal): full speed until it runs again
+ExecStopPost=/usr/local/sbin/rs812-fan --full-speed
 Restart=always
 RestartSec=10
+TimeoutStopSec=10
+# a hanging disk can block smartctl for good; the script reports in per disk and per round
+WatchdogSec=180
+NotifyAccess=all
 
 [Install]
 WantedBy=multi-user.target
